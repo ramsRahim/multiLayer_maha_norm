@@ -13,17 +13,49 @@ import random
 from scipy.linalg import cholesky
 
 
+def _loader_num_workers():
+    """Number of DataLoader workers for feature extraction.
+
+    Defaults to the SLURM CPU allocation (``$SLURM_CPUS_PER_TASK``) so the GPU is
+    not starved by single-threaded JPEG decode. Override with
+    ``$FEATURE_LOADER_WORKERS``. Capped at 8.
+    """
+    env = os.environ.get('FEATURE_LOADER_WORKERS')
+    if env is not None:
+        try:
+            return max(0, int(env))
+        except ValueError:
+            pass
+    slurm_cpus = os.environ.get('SLURM_CPUS_PER_TASK')
+    if slurm_cpus is not None:
+        try:
+            return min(8, max(0, int(slurm_cpus)))
+        except ValueError:
+            pass
+    return min(8, (os.cpu_count() or 1))
+
+
+def make_feature_dataloader(dataset, batch_size):
+    """DataLoader used for feature extraction, with parallel/pinned loading.
+
+    ``$FEATURE_LOADER_PIN=0`` disables pinned memory: torch 1.13's caching host
+    allocator keeps every pinned batch (512 MB blocks at 256x3x384x384) for the
+    process lifetime, ~100 GB of shmem per process on 384-px models.
+    """
+    num_workers = _loader_num_workers()
+    pin = os.environ.get('FEATURE_LOADER_PIN', '1') != '0'
+    kwargs = dict(batch_size=batch_size, shuffle=False,
+                  num_workers=num_workers, pin_memory=pin)
+    if num_workers > 0:
+        kwargs['persistent_workers'] = True
+        kwargs['prefetch_factor'] = 4
+    return torch.utils.data.DataLoader(dataset, **kwargs)
+
+
 timm_models = {
-'vit_small_patch14_dinov2.ft_i1k_70eps':{'config':{'model_name':'vit_small_patch14_dinov2','checkpoint_path': '/mnt/qb/hein/mmueller67/vkd/timm-ft/20250328-084036-vit_small_patch14_dinov2-518/checkpoint-69.pth.tar','num_classes':1000}},    
-'vit_small_patch14_dinov2.ft_i1k_60eps':{'config':{'model_name':'vit_small_patch14_dinov2','checkpoint_path': '/mnt/qb/hein/mmueller67/vkd/timm-ft/20250328-084036-vit_small_patch14_dinov2-518/checkpoint-59-perm.pth.tar','num_classes':1000}},    
-'vit_small_patch14_dinov2.ft_i1k_30eps':{'config':{'model_name':'vit_small_patch14_dinov2','checkpoint_path': '/mnt/qb/hein/mmueller67/vkd/timm-ft/20250325-170305-vit_small_patch14_dinov2-518/checkpoint-29-perm.pth.tar','num_classes':1000}},    
-'vit_small_patch14_dinov2.ft_i1k_9eps':{'config':{'model_name':'vit_small_patch14_dinov2','checkpoint_path': '/mnt/SHARED/mmueller67/vkd/timm-ft/20250325-222245-vit_small_patch14_dinov2-518/last.pth.tar','num_classes':1000}},
-'vit_small_patch14_dinov2.ft_i1k_13eps':{'config':{'model_name':'vit_small_patch14_dinov2','checkpoint_path': '/mnt/qb/hein/mmueller67/vkd/timm-ft/20250325-170305-vit_small_patch14_dinov2-518/checkpoint-13.pth.tar','num_classes':1000}},    
-'vit_small_patch14_dinov2.ft_i1k_6eps':{'config':{'model_name':'vit_small_patch14_dinov2','checkpoint_path': '/mnt/qb/hein/mmueller67/vkd/timm-ft/20250325-174942-vit_small_patch14_dinov2-518/last.pth.tar','num_classes':1000}},
-    'vit_small_patch16_224.dino_i1k6eps':{'config':{'model_name':'vit_small_patch16_224.dino','checkpoint_path': '/mnt/qb/hein/mmueller67/vkd/timm-ft/20250326-075337-vit_small_patch16_224_dino-224/last.pth.tar','num_classes':1000}},
-        'vit_small_patch16_224.dino':{'config': {'model_name': 'vit_small_patch16_224.dino',
+    'vit_small_patch16_224.dino':{'config': {'model_name': 'vit_small_patch16_224.dino',
    'pretrained': True,'num_classes':1000}}, 
-       'vit_base_patch16_224.dino':{'config': {'model_name': 'vit_base_patch16_224.dino',
+    'vit_base_patch16_224.dino':{'config': {'model_name': 'vit_base_patch16_224.dino',
    'pretrained': True,'num_classes':1000}}, 
     'vit_base_patch16_clip_224.laion2b_ft_in12k_in1k':{'config': {'model_name': 'vit_base_patch16_clip_224.laion2b_ft_in12k_in1k',
    'pretrained': True,'num_classes':1000}},
@@ -55,6 +87,11 @@ timm_models = {
    'pretrained': True,'num_classes':1000}},
     'resnet50.tv_in1k':{'config': {'model_name': 'resnet50.tv_in1k',
    'pretrained': True,'num_classes':1000}},
+    # SupCon-trained ResNet-50 (model_weights/resnet50-supcon.pt: encoder + linear classifier fc + projection head),
+    # re-keyed for timm by experiments/lsf/iclr-lsf/experiments/convert_supcon_checkpoint.py (head dropped);
+    # torchvision preprocessing through the resnet50.tv_in1k pretrained cfg.
+    'resnet50_supcon':{'config': {'model_name': 'resnet50.tv_in1k', 'pretrained': False, 'num_classes': 1000,
+   'checkpoint_path': 'model_weights/resnet50-supcon_timm.pth'}},
     'resnet101.tv_in1k':{'config': {'model_name': 'resnet101.tv_in1k',
    'pretrained': True,'num_classes':1000}},
     'resnet152.tv_in1k':{'config': {'model_name': 'resnet152.tv_in1k',
@@ -233,6 +270,41 @@ timm_models = {
                                 'pretrained': True, 'num_classes': 1000}},
     'clip-ViT-L14-336': {'config': {'model_name': 'vit_large_patch14_clip_336.openai_ft_in12k_in1k',
                                     'pretrained': True, 'num_classes': 1000}},
+    # ── Added: CLIP / MAE / BEiTv2 / DINOv2 ImageNet-1K models ────────────────
+    # ViT CLIP In1k (LAION-2B pretrain, fine-tuned directly on IN-1K) — timm/hf
+    'vit_base_patch16_clip_224.laion2b_ft_in1k': {'config': {'model_name': 'vit_base_patch16_clip_224.laion2b_ft_in1k',
+   'pretrained': True, 'num_classes': 1000}},
+    # BEiTv2 In1k (self-sup on IN-1K, fine-tuned on IN-1K) — timm/hf
+    'beitv2_base_patch16_224.in1k_ft_in1k': {'config': {'model_name': 'beitv2_base_patch16_224.in1k_ft_in1k',
+   'pretrained': True, 'num_classes': 1000}},
+    # BEiTv2 In21k (self-sup on IN-1K, fine-tuned on IN-22K) — timm/hf. As with the
+    # other *_in21k/_in22k backbones above, num_classes=1000 drops the 21841-class
+    # head for a randomly initialised IN-1K head (no head is trained), so its
+    # logits are random: only feature-based OOD scores are meaningful.
+    'beitv2_base_patch16_224.in1k_ft_in22k': {'config': {'model_name': 'beitv2_base_patch16_224.in1k_ft_in22k',
+   'pretrained': True, 'num_classes': 1000}},
+    # DINOv2 ViT-B/14 backbone (LVD-142M) — timm/hf. num_classes=1000 attaches a
+    # randomly initialised head (logits random); use feature-based OOD scores only.
+    'vit_base_patch14_dinov2.lvd142m': {'config': {'model_name': 'vit_base_patch14_dinov2.lvd142m',
+   'pretrained': True, 'num_classes': 1000}},
+    # MAE In1k (facebookresearch/mae ViT-B fine-tuned on IN-1K). The official
+    # checkpoint uses global average pooling + fc_norm, and its state_dict loads
+    # directly into timm's vit_base_patch16_224 (global_pool='avg'). Download once:
+    #   wget -P model_weights https://dl.fbaipublicfiles.com/mae/finetune/mae_finetuned_vit_base.pth
+    # ViT In21K (augreg, 21843-class head). num_classes=1000 drops that head for a
+    # random one: logit-based OOD scores are meaningless, use feature-based ones.
+    'vit_base_patch16_224.augreg_in21k': {'config': {'model_name': 'vit_base_patch16_224.augreg_in21k',
+   'pretrained': True, 'num_classes': 1000}},
+    # EVA02 (MIM pretrain on IN-22K, no classifier at all) — same caveat: random
+    # head, feature-based OOD scores only.
+    'eva02_base_patch14_224.mim_in22k': {'config': {'model_name': 'eva02_base_patch14_224.mim_in22k',
+   'pretrained': True, 'num_classes': 1000}},
+    # DeiT3 base (IN-1K only) — native 1000-class head, no head fitting needed.
+    'deit3_base_patch16_224.fb_in1k': {'config': {'model_name': 'deit3_base_patch16_224.fb_in1k',
+   'pretrained': True, 'num_classes': 1000}},
+    'mae_finetuned_vit_base': {'config': {'model_name': 'vit_base_patch16_224',
+   'pretrained': False, 'num_classes': 1000, 'global_pool': 'avg',
+   'checkpoint_path': 'model_weights/mae_finetuned_vit_base.pth'}},
 }
 
 
@@ -260,7 +332,87 @@ def all_equal(iterable):
     return next(g, True) and not next(g, False)
 
 
-def extract_features(model, dataset, savepath, wo_head=False):
+def classifier_head(model):
+    """The checkpoint's final linear classifier (nn.Linear).
+
+    timm's own accessor resolves it for every architecture it ships (EfficientNet's
+    .classifier, ConvNeXt's .head.fc, ViT/Mixer's .head, ...); the explicit chain is
+    the fallback for non-timm wrappers. Distilled DeiT returns (head, head_dist)
+    from get_classifier(), so the chain picks its CLS head (.head)."""
+    head = None
+    if hasattr(model, 'get_classifier'):
+        try:
+            candidate = model.get_classifier()
+            if isinstance(candidate, torch.nn.Linear):
+                head = candidate
+        except Exception:
+            head = None
+    if head is None:
+        if hasattr(model, 'fc'):                 # ResNet
+            head = model.fc
+        elif hasattr(model, 'classifier'):       # EfficientNet(V2)
+            head = model.classifier
+        elif hasattr(model, 'head') and hasattr(model.head, 'fc'):
+            head = model.head.fc                 # ConvNeXt, Swin, SwinV2
+        elif hasattr(model, 'head'):             # ViT, DeiT, Mixer
+            head = model.head
+    if head is None or getattr(head, 'weight', None) is None:
+        raise AttributeError(f'no linear classifier found on {type(model).__name__}')
+    return head
+
+
+def classifier_weights(model):
+    """(W [C, D], b [C]) numpy arrays of classifier_head(model); b = 0 when bias-free."""
+    head = classifier_head(model)
+    w = head.weight.cpu().detach().numpy()
+    b = (head.bias.cpu().detach().numpy()
+         if getattr(head, 'bias', None) is not None
+         else np.zeros(w.shape[0], dtype=w.dtype))
+    return w, b
+
+
+def logit_head_weights(model):
+    """(W, b) with logits == features @ W.T + b for the cached pre-logit feature, or
+    None when the logits are not one linear map of it -- distilled two-head DeiT
+    (logits average head(CLS) and head_dist(dist token)) and the VKD models. For
+    these, extract_features keeps writing train logits (needed: no GPU-free rebuild).
+    OODScore re-checks the map against the cached ID-test logits before using it."""
+    name = getattr(model, 'model_name', '')
+    if 'vkd' in name or getattr(model, 'head_dist', None) is not None:
+        return None
+    if hasattr(model, 'get_classifier'):
+        try:
+            if isinstance(model.get_classifier(), (tuple, list)):
+                return None
+        except Exception:
+            pass
+    try:
+        w, b = classifier_weights(model)
+    except AttributeError:
+        return None
+    return w.astype(np.float64), b.astype(np.float64)
+
+
+def logits_from_features(feats, w, b, chunk=100000):
+    """features @ w.T + b in float64, chunked (replaces the cached train logits)."""
+    out = np.empty((len(feats), w.shape[0]), dtype=np.float64)
+    for s in range(0, len(feats), chunk):
+        out[s:s + chunk] = np.asarray(feats[s:s + chunk], dtype=np.float64) @ w.T + b
+    return out
+
+
+def head_argmax(feats, w, b, chunk=100000):
+    """argmax of features @ w.T + b, chunked (no full logit matrix in RAM)."""
+    out = np.empty(len(feats), dtype=np.int64)
+    for s in range(0, len(feats), chunk):
+        out[s:s + chunk] = np.argmax(np.asarray(feats[s:s + chunk], dtype=np.float64) @ w.T + b, axis=-1)
+    return out
+
+
+def extract_features(model, dataset, savepath, wo_head=False, save_logits=True):
+    """Cache features / labels_true (and logits unless save_logits=False) in 50k shards.
+    The ImageNet train split is extracted with save_logits=False whenever
+    logit_head_weights(model) can rebuild the logits from the features."""
     torch.backends.cudnn.benchmark = True
     # save
     if not os.path.exists(savepath):
@@ -277,7 +429,10 @@ def extract_features(model, dataset, savepath, wo_head=False):
         # check if current iterate is already saved in directoy (for train
         files = os.listdir(savepath)
         complete = n_slices>1 # True for train, else False
-        for feat in ['logits_{}.npy'.format(i), 'features_{}.npy'.format(i), 'labels_true_{}.npy'.format(i)]:
+        needed = ['features_{}.npy'.format(i), 'labels_true_{}.npy'.format(i)]
+        if save_logits:
+            needed.append('logits_{}.npy'.format(i))
+        for feat in needed:
             if feat not in files:
                 complete = False
 
@@ -290,7 +445,7 @@ def extract_features(model, dataset, savepath, wo_head=False):
             slice_datasets[i] = torch.utils.data.Subset(dataset, index_slices[i])
             slice_datasets[i].__name__ = f'slice{index_slices[i].start}_to_{index_slices[i].stop}'
             slice_datasets[i].classes = dataset.classes
-            dataloader = torch.utils.data.DataLoader(slice_datasets[i], batch_size=model.batch_size)
+            dataloader = make_feature_dataloader(slice_datasets[i], model.batch_size)
 
             features = []
             logits_ = []
@@ -329,13 +484,68 @@ def extract_features(model, dataset, savepath, wo_head=False):
             labels_true = torch.cat(labels_true).numpy()
             features = np.concatenate(features, axis=0)
             logits_ = np.concatenate(logits_, axis=0)
-            predictions_dict = {'logits_{}'.format(i): logits_, 'features_{}'.format(i): features,
+            predictions_dict = {'features_{}'.format(i): features,
                                 'labels_true_{}'.format(i): labels_true}
+            if save_logits:
+                predictions_dict['logits_{}'.format(i)] = logits_
 
             for name, data in predictions_dict.items():
                 np.save(savepath + '/' + name,
                         data)
 
+
+
+def patch_token_norm(model):
+    """Final token-wise norm still to apply to forward_features() output, or None.
+
+    Token-pooled ViTs apply ``model.norm`` inside forward_features; avg-pooled ones
+    (EVA-02, BEiT-v2, MAE) keep it Identity and normalise in ``model.fc_norm``.
+    """
+    norm = getattr(model, 'norm', None)
+    if norm is not None and not isinstance(norm, torch.nn.Identity):
+        return None
+    fc_norm = getattr(model, 'fc_norm', None)
+    if fc_norm is None or isinstance(fc_norm, torch.nn.Identity):
+        raise NotImplementedError(f'{model.model_name}: no final token norm for patch features.')
+    return fc_norm
+
+
+def extract_patchmax_features(model, dataset, savepath):
+    """Cache the per-dim MAX over the final-normed patch tokens (Method B's F2,
+    extra-analysis/patch-maha/scripts/method_b_all.py::extract) as
+    ``patchmax_{i}.npy`` shards next to ``features_{i}.npy``, with the same
+    50k-sample slicing and dataloader so shard i is row-aligned with it.
+    Token-sequence ViTs, plus Swin (its [B, H, W, D] map is flattened to tokens).
+    """
+    torch.backends.cudnn.benchmark = True
+    os.makedirs(savepath, exist_ok=True)
+    model.eval()
+    token_norm = patch_token_norm(model)
+    n_prefix = int(getattr(model, 'num_prefix_tokens', 0))
+    slice_length = 50000
+    n_slices = -((-len(dataset)) // slice_length)
+    for i in range(n_slices):
+        out = os.path.join(savepath, f'patchmax_{i}.npy')
+        if n_slices > 1 and os.path.exists(out):
+            continue
+        print('Extracting patch-max features set ', i)
+        subset = torch.utils.data.Subset(
+            dataset, range(i * slice_length, min((i + 1) * slice_length, len(dataset))))
+        feats = []
+        with torch.no_grad():
+            for x, _ in tqdm(make_feature_dataloader(subset, model.batch_size)):
+                tokens = model.forward_features(x.cuda())
+                if tokens.ndim == 4 and 'swin' in model.model_name:
+                    # Swin: already-normed NHWC map; pre-logit = its spatial mean
+                    tokens = tokens.flatten(1, 2)
+                if tokens.ndim != 3:
+                    raise NotImplementedError(
+                        f'{model.model_name}: forward_features gives {tuple(tokens.shape)}, '
+                        f'not a token sequence.')
+                if token_norm is not None:
+                    tokens = token_norm(tokens)
+                feats.append(tokens[:, n_prefix:].max(1).values.float().cpu().numpy())
+        np.save(out, np.concatenate(feats, axis=0))
 
 
 def extract_openclip_embeddings(model, dataset, savepath, text=None):
@@ -371,7 +581,7 @@ def extract_openclip_embeddings(model, dataset, savepath, text=None):
             slice_datasets[i] = torch.utils.data.Subset(dataset, index_slices[i])
             slice_datasets[i].__name__ = f'slice{index_slices[i].start}_to_{index_slices[i].stop}'
             slice_datasets[i].classes = dataset.classes
-            dataloader = torch.utils.data.DataLoader(slice_datasets[i], batch_size=model.batch_size)
+            dataloader = make_feature_dataloader(slice_datasets[i], model.batch_size)
 
             features = []
             labels_true = []
@@ -471,7 +681,7 @@ def extract_clip_embeddings(model, dataset, savepath, text=None, k=250):
     if not os.path.exists(savepath):
         os.makedirs(savepath)
 
-    dataloader = torch.utils.data.DataLoader(dataset, batch_size=model.batch_size)
+    dataloader = make_feature_dataloader(dataset, model.batch_size)
     features = []
     labels_true = []
     model.eval()
@@ -575,6 +785,97 @@ def set_seed(seed=42):
 
 
 # ──────────────────────────────────────────────────────────────────────────────
+# DINOv3 (facebookresearch/dinov3 via torch.hub)
+# ──────────────────────────────────────────────────────────────────────────────
+# DINOv3 is not packaged in timm 1.0.11 (nor in transformers 4.45.2, which only
+# ships dinov2), so it is loaded through torch.hub and wrapped to expose the
+# timm-style interface the feature-extraction pipeline expects:
+#   forward_features(x) -> [B, 1+Np, D] (CLS at index 0), forward_head(feat,
+#   pre_logits=), .blocks, .norm, and a .pretrained_cfg for resolve_data_config().
+# The backbone is self-supervised (no classifier), so a randomly initialised
+# head is attached exactly like the DINOv2 timm entries above; only feature-based
+# OOD scores (pre-logit CLS embedding) are meaningful.
+
+# Registry key -> torch.hub entrypoint name (in facebookresearch/dinov3 hubconf).
+DINOV3_HUB_ENTRYPOINTS = {
+    'dinov3-vitb16-pretrain-lvd1689m': 'dinov3_vitb16',
+}
+
+
+class DinoV3Wrapper(torch.nn.Module):
+    """Adapt a facebookresearch/dinov3 backbone to the timm-style API used by
+    ``extract_features`` / ``extract_intermediate_features``."""
+
+    def __init__(self, backbone, num_classes=1000, input_size=224, crop_pct=0.875):
+        super().__init__()
+        self.backbone = backbone
+        # Expose blocks/norm directly so get_layer_config() can hook them.
+        self.blocks = backbone.blocks
+        self.norm = backbone.norm
+        embed_dim = getattr(backbone, 'embed_dim', None)
+        if embed_dim is None:
+            embed_dim = self.norm.normalized_shape[0]
+        # Fresh IN-1K head (backbone is self-supervised; logits are not the focus).
+        self.head = torch.nn.Linear(embed_dim, num_classes)
+        # Consumed by timm.data.resolve_data_config() to build the eval transform.
+        self.pretrained_cfg = {
+            'input_size': (3, input_size, input_size),
+            'interpolation': 'bicubic',
+            'mean': (0.485, 0.456, 0.406),
+            'std': (0.229, 0.224, 0.225),
+            'crop_pct': crop_pct,
+            'crop_mode': 'center',
+            'num_classes': num_classes,
+        }
+
+    def forward_features(self, x):
+        out = self.backbone.forward_features(x)
+        if isinstance(out, dict):
+            # dinov2/v3 return normalized tokens; rebuild a [B, 1+Np, D] sequence
+            # with the CLS token at index 0 (register tokens dropped).
+            cls = out['x_norm_clstoken']          # [B, D]
+            patch = out['x_norm_patchtokens']     # [B, Np, D]
+            return torch.cat([cls.unsqueeze(1), patch], dim=1)
+        return out  # fallback: assume [B, N, D] with CLS at index 0
+
+    def forward_head(self, feat, pre_logits=False):
+        cls = feat[:, 0]
+        return cls if pre_logits else self.head(cls)
+
+    def forward(self, x):
+        return self.forward_head(self.forward_features(x))
+
+
+def create_dinov3_model(model_name, num_classes=1000):
+    """Build a DINOv3 backbone via torch.hub and wrap it for the pipeline.
+
+    Configurable via environment variables:
+        DINOV3_HUB_REPO    torch.hub repo/dir   (default 'facebookresearch/dinov3')
+        DINOV3_HUB_SOURCE  'github' [default] or 'local' (path in DINOV3_HUB_REPO)
+        DINOV3_WEIGHTS     path to the gated checkpoint
+                           (default 'model_weights/<model_name>.pth')
+
+    The LVD-1689M weights are gated on HuggingFace (facebook/<model_name>); download
+    them once and either place the file at model_weights/<model_name>.pth or point
+    $DINOV3_WEIGHTS at it.
+    """
+    entry = DINOV3_HUB_ENTRYPOINTS.get(model_name)
+    if entry is None:
+        raise NotImplementedError(f'No DINOv3 hub entrypoint mapped for {model_name!r}.')
+    repo = os.environ.get('DINOV3_HUB_REPO', 'facebookresearch/dinov3')
+    source = os.environ.get('DINOV3_HUB_SOURCE', 'github')
+    weights = os.environ.get(
+        'DINOV3_WEIGHTS', os.path.join('model_weights', f'{model_name}.pth'))
+    if not os.path.isfile(weights):
+        raise FileNotFoundError(
+            f'DINOv3 weights not found at {weights!r}. Download the gated checkpoint '
+            f'facebook/{model_name} (HuggingFace) and set $DINOV3_WEIGHTS, or place it '
+            f'at model_weights/{model_name}.pth.')
+    backbone = torch.hub.load(repo, entry, source=source, weights=weights)
+    return DinoV3Wrapper(backbone, num_classes=num_classes)
+
+
+# ──────────────────────────────────────────────────────────────────────────────
 # MM++: Intermediate feature extraction utilities
 # ──────────────────────────────────────────────────────────────────────────────
 
@@ -590,12 +891,25 @@ def get_layer_config(model, model_name):
     name = model_name.lower()
     layers = []
 
-    if any(x in name for x in ['vit_', 'vit-', 'deit3_', 'deit_', 'eva02_', 'xcit_']):
+    if any(x in name for x in ['vit_', 'vit-', 'deit3_', 'deit_', 'eva02_', 'xcit_', 'beit', 'dinov3']):
+        # Match the model's OWN pooling. Token-pooled ViTs classify from the CLS
+        # token after model.norm; average-pooled ones (e.g. BEiT-v2, where
+        # model.norm is an Identity and the LayerNorm lives in model.fc_norm)
+        # classify from the mean of the patch tokens after fc_norm. Using CLS on
+        # an avg-pooled model yields a feature the classifier never sees -- for
+        # beitv2_base_patch16_224 it differs from the true pre-logit feature by
+        # ~293 in max-abs, so every downstream statistic would be fitted on the
+        # wrong representation.
+        avg_pooled = getattr(model, 'global_pool', 'token') == 'avg'
+        n_prefix = int(getattr(model, 'num_prefix_tokens', 1))
+        block_pool = f'mean_patch{n_prefix}' if avg_pooled else 'cls'
         for i, block in enumerate(model.blocks):
-            layers.append((f'block_{i:02d}', block, 'cls'))
-        # Add the final LayerNorm output (post-norm CLS token = pre-logit feature)
-        # This is what M++ (Mahalanobis_norm) uses, giving ~5pp better AUROC than block_11 alone
-        if hasattr(model, 'norm'):
+            layers.append((f'block_{i:02d}', block, block_pool))
+        # Final pre-logit feature: post-norm CLS (token pooling) or fc_norm output
+        # (avg pooling; fc_norm is applied AFTER pooling so it is already [B, D]).
+        if avg_pooled and hasattr(model, 'fc_norm'):
+            layers.append(('norm', model.fc_norm, 'identity'))
+        elif hasattr(model, 'norm'):
             layers.append(('norm', model.norm, 'cls'))
     elif 'mixer_' in name:
         for i, block in enumerate(model.blocks):
@@ -629,7 +943,12 @@ def _pool_hook_output(feat, pool_type):
     if isinstance(feat, (tuple, list)):
         feat = feat[0]
     feat = feat.detach().float()
-    if pool_type == 'cls':
+    if pool_type == 'identity':
+        return feat                            # already [B, D] (post-pool fc_norm)
+    elif pool_type.startswith('mean_patch'):
+        n_prefix = int(pool_type[len('mean_patch'):] or 1)
+        return feat[:, n_prefix:].mean(dim=1)  # [B, N, D] → [B, D] (avg pooling)
+    elif pool_type == 'cls':
         return feat[:, 0]                      # [B, N, D] → [B, D]
     elif pool_type == 'mean_seq':
         if feat.dim() == 3:
@@ -696,7 +1015,7 @@ def extract_intermediate_features(model, dataset, savepath):
         indices = list(range(slice_i * slice_length,
                              min((slice_i + 1) * slice_length, len(dataset))))
         subset = torch.utils.data.Subset(dataset, indices)
-        dataloader = torch.utils.data.DataLoader(subset, batch_size=model.batch_size)
+        dataloader = make_feature_dataloader(subset, model.batch_size)
 
         captured = {n: [] for n in layer_names}
 
@@ -761,4 +1080,44 @@ def load_intermediate_features(savepath, n_expected):
         layer_feats.append(feats.astype(np.float64))
 
     return layer_feats
+
+
+def intermediate_features_complete(savepath, n_expected, n_layers=None):
+    """Cheap completeness check for cached intermediate features.
+
+    Verifies ``layer_names.json`` exists, has ``n_layers`` entries (if given),
+    and that every layer's shards together contain exactly ``n_expected``
+    samples -- reading only the .npy headers via ``mmap_mode='r'`` so nothing
+    is loaded into RAM. Use this instead of ``load_intermediate_features`` when
+    the features are streamed from disk downstream (e.g. the MM++ train fits),
+    to avoid materialising the full train set (~100+ GB) in memory.
+
+    Returns True if complete, False otherwise.
+    """
+    names_path = os.path.join(savepath, 'layer_names.json')
+    if not os.path.exists(names_path):
+        return False
+    with open(names_path) as f:
+        layer_names = json.load(f)
+    if n_layers is not None and len(layer_names) != n_layers:
+        return False
+
+    for lname in layer_names:
+        parts = [fn for fn in os.listdir(savepath)
+                 if fn.startswith(f'layer_{lname}_features_') and fn.endswith('.npy')]
+        if not parts:
+            return False
+        total = 0
+        for p in parts:
+            try:
+                arr = np.load(os.path.join(savepath, p), mmap_mode='r')
+            except Exception:
+                return False
+            total += arr.shape[0]
+            del arr
+        if total != n_expected:
+            print(f'[MM++] Warning: expected {n_expected} samples for layer {lname}, '
+                  f'got {total}. Re-run extract_intermediate_features.')
+            return False
+    return True
 

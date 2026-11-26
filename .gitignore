@@ -11,4 +11,10 @@ OpenOOD/
 .codex
 .claude/
 /output/
-# /assets/
+/assets/
+/extra-analysis/
+/assets/
+/experiments/
+/data/
+/external/
+/scripts/

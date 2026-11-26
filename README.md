@@ -1,55 +1,81 @@
-# [Mahalanobis++: Improving OOD Detection via Feature Normalization](https://arxiv.org/abs/2505.18032)
+# [MM++: Post-Hoc Scale-Invariant Multilayer OOD Detection via Top-K Gated Feature Fusion](https://arxiv.org/abs/2606.17352)
 
-Maximilian Müller, Matthias Hein
+Rahim Hossain, Md Tawheedul Islam Bhuian, Md Farhan Shadiq, Kyoung-Don Kang
+**State University of New York at Binghamton**  
 
-**University of Tübingen**  
-**Tübingen AI Center**
+**Abstract.** 
 
-
-Paper: [https://arxiv.org/abs/2505.18032](https://arxiv.org/abs/2505.18032)  
-
-## Paper abstract
-
-Detecting out-of-distribution (OOD) examples is an important task for deploying reliable machine learning models in safety-critial applications. 
-While post-hoc methods based on the Mahalanobis distance applied to pre-logit features are among the most effective for ImageNet-scale OOD detection, their performance varies significantly across models. We connect this inconsistency to strong variations in feature norms, indicating severe violations of the Gaussian assumption underlying the Mahalanobis distance estimation. We show that simple $\ell_2$-normalization of the features mitigates this problem effectively, aligning better with the premise of normally distributed data with shared covariance matrix. Extensive experiments on 44 models across diverse architectures and pretraining schemes show that $\ell_2$-normalization improves the conventional Mahalanobis distance-based approaches significantly and consistently, and outperforms other recently proposed OOD detection methods.
-
-
-<table>
-  <tr>
-    <td>
-      <img src="assets/exp-obs-fnorm-swinv2_base_window12to24_192to384.ms_in22k_ft_in1k(1).png" alt="Left Image" height="300"/>
-    </td>
-    <td>
-      <img src="assets/fnorm-smaha-swinv2_base_window12to24_192to384.ms_in22k_ft_in1k.png" alt="Left Image" height="300"/>
-    </td>
-  </tr>
-  <tr>
-    <td colspan="2" style="text-align: center; padding-top: 10px; max-width: 600px;">
-      <b>Left: The Gaussian assumption may be severely violated.</b> We simulate how the feature norms per class would be distributed if they were sampled from Gaussians with the means and covariance matrix used for the Mahalanobis distance estimation. The feature norm distribution observed in practice differs strongly, as both the average norms across classes and the norms within each class vary much stronger than expected.<br><br>
-      <b>Right: Normalization improves dependence of OOD score on feature norm.</b> For non-normalized features, the smaller the feature norm, the smaller the Mahalanobis OOD score, irrespective of whether a sample is ID or not. OOD samples with small feature norms are systematically classified as ID.  After normalization, OOD samples with small feature norms can be detected, and OOD detection is significantly improved.
-    </td>
-  </tr>
-</table>
+We introduce MM++ (Multilayer Mahalanobis++), a strictly post-hoc, and scale-invariant framework for Out-of-Distribution (OOD) detection. To address the trade-off between scale invariance and hierarchical expressivity, MM++ constructs a principled joint feature space. It first identifies discriminative intermediate layers by measuring entropy density drops, which mark the boundaries of sharp semantic compression. By fusing these selected layers with the terminal representation, the framework captures latent cross-layer correlations while mitigating early-layer noise. Crucially, a Ledoit-Wolf regularized tied covariance matrix stabilizes this unified space, enabling reliable distance estimation. Requiring no auxiliary OOD data, classifier fine-tuning, or architectural modifications, MM++ delivers robust performance across distinct architectures for both near- and far-OOD detection.
 
 ## **Using this repository**:
 ````
 # install packages
-conda env create -f ninco_maha.yml
+conda env create -f environment.yml
 conda activate NINCO_maha
 pip install libmr==0.1.9
 
-# go to NINCO folder and download NINCO data
+# download NINCO data
 cd NINCO
 wget https://zenodo.org/record/8013288/files/NINCO_all.tar.gz?download=1 -O NINCO_all.tar.gz
 tar -xvzf NINCO_all.tar.gz
 
-# go to OpenOOD folder and download data
+# download the OpenOOD v1.5 data
 cd ../OpenOOD
 python ./scripts/download/download.py --contents 'datasets' 'checkpoints' --datasets 'ood_v1.5' --checkpoints 'ood_v1.5' --save_dir './data' './results' --dataset_mode 'benchmark'
 ````
 
-Then please edit `NINCO/data/paths_config.py` to set `ninco_folder` to the folder where the downloaded NINCO datasets have been extracted (containing the folders `NINCO_OOD_classes`,  `NINCO_OOD_unit_tests` and  `NINCO_popular_datasets_subsamples`).
-Also, set `repo_path` to the absolute path of the NINCO repository, and specify the correct ImageNet path.
+Then edit `data/paths_config.py`: set `ninco_folder` to the extracted NINCO folder (containing `NINCO_OOD_classes`, `NINCO_OOD_unit_tests` and `NINCO_popular_datasets_subsamples`), `repo_path` to this repository, and the `ImageNet1K` / `ImageNet-LT` roots in `dset_location_dict`.
+
+## Repository layout
+
+| Path | What it is |
+|---|---|
+| `evaluate.py` | The single evaluation driver (ID = ImageNet-1K or ImageNet-LT via `--id`). Per-ID settings live in `ID_CONFIGS`. |
+| `detection_methods.py` | All OOD scores (MSP, Energy, ViM, KNN, NNGuide, Mahalanobis / Mahalanobis++, PatchMaha, MM++, X-Maha, ...). |
+| `utils.py` | Model registry (`timm_models`), feature extraction, metrics, classifier-head helpers. |
+| `datasets.py`, `data/` | Dataset readers; `data/*.csv` are the OOD image lists (Texture = OpenOOD v1.5 list, 5,160 images; `texture_legacy5640.csv` is the older 5,640-image list). |
+| `run_eval.sh` | Benchmark runner (local or `sbatch`) around `evaluate.py`. |
+| `cache_imgnet1k/`, `cache_imgnetlt/` | Feature / fit / score caches (git-ignored, see below). |
+
+## Run evaluation
+
+`run_eval.sh` runs one `evaluate.py` process per (model, OOD dataset), skips (model, dataset, method) triples that are already complete in `metrics.json`, and can be submitted as a SLURM array (one task per model):
+````bash
+./run_eval.sh --id imagenet1k --models vit_base_patch16_224.augreg_in21k_ft_in1k \
+              --datasets openood9 --methods "MSP,Mahalanobis,Mahalanobis_norm,PatchMaha"
+
+mkdir -p logs && sbatch --array=0-1 run_eval.sh --id imagenet_lt \
+              --models "vit_base_patch16_224.augreg2_in21k_ft_in1k convnext_tiny.fb_in1k" --datasets openood9
+````
+Dataset groups: `near` (ssb_hard, NINCO), `far` (inaturalist, texture, openimages_o), `covariate` (imagenet_c/r/v2/es), `openood9` (all of the above), `extra` (places, imagenet_o, sun), `all` (12 sets). `--methods all` uses the ID set's method list. `--models` takes explicit `utils.timm_models` keys or a list file defining a bash `MODELS` array.
+
+`evaluate.py` can also be called directly, e.g.
+````bash
+python evaluate.py --id imagenet1k --model_name swinv2_base_window12to24_192to384.ms_in22k_ft_in1k \
+                   --dataset NINCO --method Mahalanobis_norm,PatchMaha --batch_size 128
+python evaluate.py --id imagenet1k --model_name <model> --dataset ./data/texture.csv \
+                   --dataset_paths_prefix ./OpenOOD/data/ --method all
+````
+A model's first run needs a forward pass over the whole ImageNet-1K train set to extract its train features. Results are merged into `<cache>/scores/metrics.json` as `metrics[id_set][ood_dataset][model][method]` (class-mean AUROC / FPR@95, bootstrap CIs); per-run score arrays go to `<cache>/scores/<model>/<dataset>/E<timestamp>.npz`.
+
+AdaSCALE-A (`--method AdaSCALE`) and ODIN use gradient-enabled image passes rather than cached features; their calibration and scores are cached under `cache_methods`.
+
+The CIFAR models (currently only the ResNet models) can be evaluated directly via the OpenOOD benchmark (run from `OpenOOD` folder):
+````
+python eval_cifar.py
+````
+
+## Caches
+
+`--path_to_cache` defaults to `./cache_imgnet1k` (ImageNet-1K ID) or `./cache_imgnetlt` (ImageNet-LT ID). Only what needs a GPU pass or a heavy fit is stored, plus the scores:
+
+| Directory | Contents |
+|---|---|
+| `cache_train/<model>/` | `features_<i>.npy` (pre-logit feature), `patchmax_<i>.npy` (PatchMaha patch-max feature), `labels_true_<i>.npy`, 50k-image shards. **Train logits are not cached** for linear-head models: they are rebuilt as `features @ W.T + b` only when a fit needs them (KL-Matching reference, NNGuide bank); the head is first checked against the cached val logits, and models whose logits are not one linear map of the feature (e.g. distilled DeiT) keep `logits_<i>.npy`. |
+| `cache_val/<model>/`, `cache_ood/<model>/<dataset>/` | features, patch-max, logits, labels for the ID test set and each OOD set. |
+| `cache_{train,val,ood}_inter/<model>/` | Per-layer features for MM++ / X-Maha (`layer_<name>_features_<i>.npy`). |
+| `cache_methods/<model>/` | Fitted statistics (class means, precisions, KPCA bases, ViM/NECO fits, ...) and cached ID-test scores. The KNN index is **not** cached: `evaluate_KNN` rebuilds the flat index from the train features in memory (seconds). |
+| `scores/` | `metrics.json` and the per-run score arrays. |
 
 ## Method
 The usual Mahalanobis distance for OOD detection, but with normalized features:
@@ -94,17 +120,6 @@ def evaluate_Mahalanobis_norm(feature_id_train, feature_id_val, feature_ood, tra
     return score_id, score_ood
 ```
 
-## Run evaluation
-Evaluate an ImageNet SwinV2-base model with Mahalanobis++ on NINCO by running the following command from the `NINCO` folder: 
-````
-python3 evaluate.py --model_name swinv2_base_window12to24_192to384.ms_in22k_ft_in1k --method all --dataset NINCO --batch_size 128
-````
-Note that this takes considerable time since on a model's first run it requires a forward pass over the whole ImageNet-1K train set to extract the train features. Specifying `--method all` evaluates all methods. For the other OpenOOD datasets, you can specify `--dataset openood-datasets --dataset_paths_prefix ./OpenOOD/data/`. 
-
-The CIFAR models (currently only the ResNet models) can be evaluated directly via the OpenOOD benchmark (run from `OpenOOD` folder):
-````
-python eval_cifar.py
-````
 ## ImageNet Results
 
 
