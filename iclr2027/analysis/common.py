@@ -68,13 +68,14 @@ def load_labels(lay, split):
                            for p in _shards(d, 'labels_true_')]).astype(np.int64)
 
 
-def load_layer(directory, lname, normalize=True):
+def load_layer(directory, lname, normalize=True, dtype=np.float64):
     parts = _shards(directory, f'layer_{lname}_features_')
     if not parts:
         raise FileNotFoundError(f'no shards for {lname} in {directory}')
-    x = np.concatenate([np.load(os.path.join(directory, p)) for p in parts]).astype(np.float64)
+    x = np.concatenate([np.load(os.path.join(directory, p)) for p in parts]).astype(dtype, copy=False)
     if normalize:
-        x /= np.linalg.norm(x, axis=1, keepdims=True).clip(min=1e-10)
+        # norms in float64 for accuracy, applied in place in the requested dtype
+        x /= np.sqrt(np.einsum('ij,ij->i', x, x, dtype=np.float64)).clip(min=1e-10).astype(dtype)[:, None]
     return x
 
 
@@ -197,7 +198,12 @@ def _maha_all_gpu(X, means, prec, chunk=16384):
 def maha_all(X, means, prec, chunk=8192):
     """Returns (d2_min [N], argmin [N]) for -min_c Mahalanobis."""
     if USE_GPU:
-        return _maha_all_gpu(X, means, prec)
+        try:
+            return _maha_all_gpu(X, means, prec)
+        except Exception as e:                      # shared GPU out of memory -> CPU fallback
+            if 'out of memory' not in str(e).lower():
+                raise
+            import torch; torch.cuda.empty_cache()
     Pm = means @ prec
     mPm = np.einsum('cd,cd->c', means, Pm)
     out = np.empty(len(X)); arg = np.empty(len(X), dtype=np.int64)

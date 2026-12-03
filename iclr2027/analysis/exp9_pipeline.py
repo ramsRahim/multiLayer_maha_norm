@@ -46,6 +46,7 @@ ap.add_argument('--max_ood', type=int, default=50000)
 ap.add_argument('--n_classes', type=int, default=1000)
 ap.add_argument('--variants', nargs='+', default=['F', 'BD', 'CS'])
 ap.add_argument('--score_dir', required=True, help='where per-sample scores (npz) are written')
+ap.add_argument('--lean', action='store_true', help='memory-lean float32 statistics (for ImageNet-1K)')
 a = ap.parse_args()
 
 
@@ -80,10 +81,55 @@ class Fit:
         self.s = np.einsum('ij,ij->i', r, r)
         self.n = len(y)
 
+    @property
+    def G(self):
+        return self.r.T @ self.r
+
+    def cross(self, other):
+        return self.r.T @ other.r
+
+
+class LeanFit:
+    """Same statistics as Fit, computed in float64 chunks from float32 features without
+    materializing the residual matrix (memory-lean; used for the 1.28M-image ImageNet-1K set).
+    Residual Gram = X^T X - sum_c n_c mu_c mu_c^T; cross-Gram analogous."""
+
+    def __init__(self, x32, y, C, mask=None, chunk=131072):
+        import scipy.sparse as sp
+        self.x32, self.y, self.mask, self.chunk, self.C = x32, y, mask, chunk, C
+        D = x32.shape[1]
+        sums = np.zeros((C, D)); XtX = np.zeros((D, D)); cnt = np.zeros(C)
+        for xc, yc in self._chunks():
+            oh = sp.csr_matrix((np.ones(len(yc)), (yc, np.arange(len(yc)))), shape=(C, len(yc)))
+            sums += oh @ xc; XtX += xc.T @ xc; cnt += np.bincount(yc, minlength=C)
+        self.counts = cnt
+        self.m = sums / cnt.clip(min=1)[:, None]
+        self.G = XtX - (self.m.T * cnt) @ self.m
+        self.n = int(cnt.sum())
+        s = []
+        for xc, yc in self._chunks():
+            d = xc - self.m[yc]; s.append(np.einsum('ij,ij->i', d, d))
+        self.s = np.concatenate(s)
+
+    def _chunks(self):
+        N = len(self.y)
+        for a0 in range(0, N, self.chunk):
+            sl = slice(a0, min(N, a0 + self.chunk))
+            xc = self.x32[sl].astype(np.float64); yc = self.y[sl]
+            if self.mask is not None:
+                mk = self.mask[sl]; xc, yc = xc[mk], yc[mk]
+            yield xc, yc
+
+    def cross(self, other):
+        XtY = np.zeros((self.x32.shape[1], other.x32.shape[1]))
+        for (xc, _), (oc, _) in zip(self._chunks(), other._chunks()):
+            XtY += xc.T @ oc
+        return XtY - (self.m.T * self.counts) @ other.m
+
 
 def precisions(fl, fa, Dl, variants):
     """Returns {variant: (P, P_anchor_part)} for block order [l, a]."""
-    Gll = fl.r.T @ fl.r; Gla = fl.r.T @ fa.r; Gaa = fa.r.T @ fa.r
+    Gll = fl.G; Gla = fl.cross(fa); Gaa = fa.G
     n = fl.n
     out = {}
     cov = lw_from(np.block([[Gll, Gla], [Gla.T, Gaa]]),
@@ -135,8 +181,11 @@ def run(model):
     ho_idx = np.where(ho)[0]
     if len(ho_idx) > a.max_holdout:
         ho_idx = np.sort(rng.choice(ho_idx, a.max_holdout, replace=False))
-    dsets = [d for d in (SEMANTIC + (COVARIATE if a.covariate else []))
-             if os.path.exists(os.path.join(lay.ood_dir(d), f'layer_{names[ANC]}_features_0.npy'))]
+    have = lambda d: os.path.exists(os.path.join(lay.ood_dir(d), f'layer_{names[ANC]}_features_0.npy'))
+    sem = list(SEMANTIC)
+    if not have('texture_legacy5640') and have('texture'):      # fall back to the OpenOOD v1.5 Textures
+        sem[sem.index('texture_legacy5640')] = 'texture'
+    dsets = [d for d in (sem + (COVARIATE if a.covariate else [])) if have(d)]
     ood_idx = {}
     for d in dsets:
         n = sum(np.load(os.path.join(lay.ood_dir(d), f), mmap_mode='r').shape[0]
@@ -145,17 +194,25 @@ def run(model):
             np.random.default_rng(0).choice(n, a.max_ood, replace=False))
     log(f'{model} [{a.id_set}] L={L} train={len(ytr)} fit={fit.sum()} holdout={len(ho_idx)} dsets={dsets}')
 
+    FitC = LeanFit if a.lean else Fit
+
     def layer_all(lname):
-        xtr = load_layer(lay.d('cache_train_inter'), lname)
+        xtr = load_layer(lay.d('cache_train_inter'), lname, dtype=np.float32 if a.lean else np.float64)
         assert len(xtr) == len(ytr), f'{lname}: {len(xtr)} vs {len(ytr)} labels'
         xv = load_layer(lay.d('cache_val_inter'), lname)
         xo = {d: load_layer(lay.ood_dir(d), lname)[ood_idx[d]] for d in dsets}
         return xtr, xv, xo
 
     xtr, va_a, od_a = layer_all(names[ANC])
-    Fa = Fit(xtr, ytr, C); Fa_fit = Fit(xtr[fit], ytr[fit], C); ho_a = xtr[ho_idx]; del xtr
-    P_a = sla.pinvh(lw_from(Fa.r.T @ Fa.r, float(Fa.s @ Fa.s), Fa.n))
-    P_a_fit = sla.pinvh(lw_from(Fa_fit.r.T @ Fa_fit.r, float(Fa_fit.s @ Fa_fit.s), Fa_fit.n))
+    if a.lean:
+        Fa = LeanFit(xtr, ytr, C); Fa_fit = LeanFit(xtr, ytr, C, mask=fit)
+    else:
+        Fa = Fit(xtr, ytr, C); Fa_fit = Fit(xtr[fit], ytr[fit], C)
+    ho_a = xtr[ho_idx].astype(np.float64)
+    if not a.lean:
+        del xtr
+    P_a = sla.pinvh(lw_from(Fa.G, float(Fa.s @ Fa.s), Fa.n))
+    P_a_fit = sla.pinvh(lw_from(Fa_fit.G, float(Fa_fit.s @ Fa_fit.s), Fa_fit.n))
     store = {}
     s_id, _ = maha_all(va_a, Fa.m, P_a)
     store['anchor|val'] = s_id.astype(np.float32)
@@ -173,13 +230,14 @@ def run(model):
     for l in range(L):
         xtr, xv, xo = layer_all(names[l])
         res['dims'].append(int(xtr.shape[1]))
-        Fl = Fit(xtr, ytr, C)
-        ev = np.linalg.eigvalsh(lw_from(Fl.r.T @ Fl.r, float(Fl.s @ Fl.s), Fl.n)).clip(min=1e-8)
+        Fl = FitC(xtr, ytr, C)
+        ev = np.linalg.eigvalsh(lw_from(Fl.G, float(Fl.s @ Fl.s), Fl.n)).clip(min=1e-8)
         p = ev / ev.sum(); res['entropy_density'][names[l]] = float(-(p * np.log(p)).sum() / len(p))
         if l == ANC:
             break
-        Fl_fit = Fit(xtr[fit], ytr[fit], C); ho_l = xtr[ho_idx]; del xtr
-        Dl = Fl.r.shape[1]
+        Fl_fit = LeanFit(xtr, ytr, C, mask=fit) if a.lean else Fit(xtr[fit], ytr[fit], C)
+        ho_l = xtr[ho_idx].astype(np.float64)
+        Dl = xtr.shape[1]
         Pfull, _, info_full = precisions(Fl, Fa, Dl, a.variants)
         Pfit, _, info_fit = precisions(Fl_fit, Fa_fit, Dl, a.variants)
         m_full = np.concatenate([Fl.m, Fa.m], 1); m_fit = np.concatenate([Fl_fit.m, Fa_fit.m], 1)
@@ -209,7 +267,7 @@ def run(model):
             f'{v}: gain={100*np.mean([ent[v]["ood"][d][0]-anchor["ood"][d][0] for d in sem]):+.2f} '
             f'sdlog={ent[v]["id"]["sdlog"]:.4f}' for v in a.variants) +
             (f' | k_cs={info_full.get("k_cs")}' if 'CS' in a.variants else ''))
-        del Fl, Fl_fit, xv, xo
+        del Fl, Fl_fit, xv, xo, xtr
     os.makedirs(a.score_dir, exist_ok=True)
     np.savez(os.path.join(a.score_dir, f'{a.id_set}_{model}{"_cov" if a.covariate else ""}.npz'), **store)
     return res
