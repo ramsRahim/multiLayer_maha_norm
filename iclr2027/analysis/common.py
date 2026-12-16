@@ -180,15 +180,18 @@ USE_GPU = os.environ.get('MAHA_GPU', '0') == '1'
 
 
 def _maha_all_gpu(X, means, prec, chunk=16384):
+    # float64: the expansion x'Px - 2x'Pm + m'Pm cancels catastrophically in float32 when the precision is
+    # ill-conditioned (near-constant early-block features); float32 here corrupted early-block LSF-B scores.
     import torch
     dev = 'cuda'
-    P = torch.as_tensor(prec, dtype=torch.float32, device=dev)
-    M = torch.as_tensor(means, dtype=torch.float32, device=dev)
+    DT = torch.float64
+    P = torch.as_tensor(prec, dtype=DT, device=dev)
+    M = torch.as_tensor(means, dtype=DT, device=dev)
     Pm = M @ P
     mPm = (M * Pm).sum(1)
     out = np.empty(len(X)); arg = np.empty(len(X), dtype=np.int64)
     for s in range(0, len(X), chunk):
-        x = torch.as_tensor(X[s:s + chunk], dtype=torch.float32, device=dev)
+        x = torch.as_tensor(X[s:s + chunk], dtype=DT, device=dev)
         d2 = (x @ P * x).sum(1, keepdim=True) - 2.0 * (x @ Pm.T) + mPm[None, :]
         v, a = d2.min(1)
         out[s:s + chunk] = v.double().cpu().numpy(); arg[s:s + chunk] = a.cpu().numpy()
